@@ -1,10 +1,14 @@
 package managedproxy
 
 import (
+	"context"
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 )
+
+const serverDNSLookupTimeout = 500 * time.Millisecond
 
 var (
 	tailscaleIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -20,12 +24,46 @@ type hostInterface struct {
 var (
 	listHostInterfaces = systemHostInterfaces
 	probeRouteSourceIP = systemRouteSourceIP
+	lookupServerIPs    = systemLookupServerIPs
 )
 
 type nodeInterfaceResolver struct {
-	ifaces  []hostInterface
-	sources map[netip.Addr]netip.Addr
-	probed  map[netip.Addr]bool
+	ifaces          []hostInterface
+	hasCandidateNIC bool
+	sources         map[netip.Addr]netip.Addr
+	probed          map[netip.Addr]bool
+	resolvedHosts   map[string][]netip.Addr
+}
+
+func initNodeInterfaceResolver(physical string, resolver **nodeInterfaceResolver) *nodeInterfaceResolver {
+	if *resolver == nil {
+		ifaces, err := listHostInterfaces()
+		if err != nil {
+			ifaces = nil
+		}
+		*resolver = &nodeInterfaceResolver{
+			ifaces:          ifaces,
+			hasCandidateNIC: hasCandidateRouteInterface(ifaces, physical),
+			sources:         map[netip.Addr]netip.Addr{},
+			probed:          map[netip.Addr]bool{},
+			resolvedHosts:   map[string][]netip.Addr{},
+		}
+	}
+	return *resolver
+}
+
+func (r *nodeInterfaceResolver) routeSource(target netip.Addr) (netip.Addr, bool) {
+	if r.probed[target] {
+		src := r.sources[target]
+		return src, src.IsValid()
+	}
+	r.probed[target] = true
+	src, ok := probeRouteSourceIP(target)
+	if ok && src.IsValid() {
+		r.sources[target] = src
+		return src, true
+	}
+	return netip.Addr{}, false
 }
 
 func resolveNodeInterface(server, dialerProxy, physical string, resolver **nodeInterfaceResolver) string {
@@ -34,38 +72,117 @@ func resolveNodeInterface(server, dialerProxy, physical string, resolver **nodeI
 	if strings.TrimSpace(dialerProxy) != "" {
 		return ""
 	}
-	dst, ok := parseLiteralServerIP(server)
-	if !ok || !needsRouteInterfaceLookup(dst) {
+	if dst, ok := parseLiteralServerIP(server); ok {
+		if !needsRouteInterfaceLookup(dst) {
+			return ""
+		}
+		r := initNodeInterfaceResolver(physical, resolver)
+		if len(r.ifaces) == 0 {
+			return ""
+		}
+		return selectNodeRouteInterface(dst, physical, r.ifaces, r.routeSource)
+	}
+	host := normalizeLookupHostname(server)
+	if host == "" {
 		return ""
 	}
-	if *resolver == nil {
-		ifaces, err := listHostInterfaces()
-		if err != nil {
-			ifaces = nil
-		}
-		*resolver = &nodeInterfaceResolver{
-			ifaces:  ifaces,
-			sources: map[netip.Addr]netip.Addr{},
-			probed:  map[netip.Addr]bool{},
-		}
-	}
-	r := *resolver
-	if len(r.ifaces) == 0 {
+	r := initNodeInterfaceResolver(physical, resolver)
+	if !r.hasCandidateNIC {
 		return ""
 	}
-	return selectNodeRouteInterface(dst, physical, r.ifaces, func(target netip.Addr) (netip.Addr, bool) {
-		if r.probed[target] {
-			src := r.sources[target]
-			return src, src.IsValid()
+	addrs, cached := r.resolvedHosts[host]
+	if !cached {
+		addrs = lookupServerIPs(host)
+		r.resolvedHosts[host] = addrs
+	}
+	return selectHostRouteInterface(addrs, physical, r.ifaces, r.routeSource)
+}
+
+func normalizeLookupHostname(server string) string {
+	host := strings.TrimSpace(server)
+	if host == "" || strings.HasPrefix(host, "[") || strings.ContainsAny(host, " \t\r\n/:") {
+		return ""
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return ""
+	}
+	// Reject malformed/unusable literal IP strings (e.g. loopback/link-local)
+	// that parseLiteralServerIP intentionally excluded.
+	if _, err := netip.ParseAddr(host); err == nil || legacyIPv4(host).IsValid() {
+		return ""
+	}
+	return host
+}
+
+func hasCandidateRouteInterface(ifaces []hostInterface, physical string) bool {
+	for _, iface := range ifaces {
+		if iface.name == "" || iface.name == physical {
+			continue
 		}
-		r.probed[target] = true
-		src, ok := probeRouteSourceIP(target)
-		if ok && src.IsValid() {
-			r.sources[target] = src
-			return src, true
+		for _, pf := range iface.prefixes {
+			addr := pf.Addr()
+			if isTailscaleAddr(addr) {
+				return true
+			}
+			if addr.IsPrivate() && pf.Bits() > 0 && pf.Bits() < addr.BitLen() {
+				return true
+			}
 		}
-		return netip.Addr{}, false
-	})
+	}
+	return false
+}
+
+func selectHostRouteInterface(addrs []netip.Addr, physical string, ifaces []hostInterface, routeSource func(netip.Addr) (netip.Addr, bool)) string {
+	if len(addrs) == 0 {
+		return ""
+	}
+	chosen := ""
+	for _, raw := range addrs {
+		dst := raw.WithZone("").Unmap()
+		if !dst.IsValid() || dst.IsLoopback() || dst.IsUnspecified() || dst.IsLinkLocalUnicast() || dst.IsMulticast() {
+			return ""
+		}
+		if !needsRouteInterfaceLookup(dst) {
+			return ""
+		}
+		src, ok := routeSource(dst)
+		if !ok || !src.IsValid() || src.IsLoopback() || src.IsUnspecified() {
+			// Unroutable address family (e.g. AAAA on an IPv4-only host): ignore
+			// this record unless no other resolved IP yields a valid route.
+			continue
+		}
+		if matched, found := findInterfaceByAddr(ifaces, src); found && matched.name == physical {
+			return ""
+		}
+		iface := selectNodeRouteInterface(dst, physical, ifaces, routeSource)
+		if iface == "" {
+			return ""
+		}
+		if chosen == "" {
+			chosen = iface
+		} else if chosen != iface {
+			return ""
+		}
+	}
+	return chosen
+}
+
+func systemLookupServerIPs(host string) []netip.Addr {
+	ctx, cancel := context.WithTimeout(context.Background(), serverDNSLookupTimeout)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(addrs) == 0 {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, addr := range addrs {
+		addr = addr.WithZone("").Unmap()
+		if addr.IsValid() {
+			out = append(out, addr)
+		}
+	}
+	return out
 }
 
 func parseLiteralServerIP(server string) (netip.Addr, bool) {

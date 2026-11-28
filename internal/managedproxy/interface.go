@@ -138,10 +138,10 @@ func selectPhysicalInterface(route, hardware, nwi string, usable map[string]bool
 
 // BindInterface changes only the core's host transport. MATCH routing and
 // proxy credentials remain intact; this does not create a guest direct route.
-// Direct proxy nodes whose literal server IP is routed via Tailscale or a
-// directly attached private subnet on another host interface get a per-node
-// interface-name so they follow the host's route to that node while DNS and
-// public proxy nodes remain pinned to the physical uplink.
+// Direct proxy nodes whose server (literal IP or resolved hostname) is routed
+// via Tailscale or a directly attached private subnet on another host interface
+// get a per-node interface-name so they follow the host's route to that node
+// while DNS and public proxy nodes remain pinned to the physical uplink.
 func BindInterface(data []byte, name string) ([]byte, error) {
 	if name == "" {
 		return nil, errors.New("缺少物理网卡，不能启动代理")
